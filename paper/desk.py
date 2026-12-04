@@ -62,6 +62,27 @@ class DeskLedger:
                     UNIQUE (round_id, request_id)
                 )
             ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS seat_adjudications (
+                    round_id TEXT NOT NULL,
+                    move_id TEXT NOT NULL,
+                    visitor_id TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('rejected', 'departed')),
+                    departure TEXT,
+                    response TEXT NOT NULL,
+                    PRIMARY KEY (round_id, move_id),
+                    CHECK ((status = 'departed') = (departure IS NOT NULL))
+                )
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS seat_admissions (
+                    round_id TEXT NOT NULL,
+                    move_id TEXT NOT NULL,
+                    departure TEXT NOT NULL,
+                    response TEXT NOT NULL,
+                    PRIMARY KEY (round_id, move_id)
+                )
+            ''')
 
     @staticmethod
     def _decode(row) -> DeskAttempt:
@@ -101,9 +122,14 @@ class DeskLedger:
         ''', self._values(permit))
         return DeskAttempt(permit, None)
 
-    def list_printed(self, round_id: str) -> list[DeskAttempt]:
-        with self._connection() as conn:
+    def list_printed(self, round_id: str, conn=None) -> list[DeskAttempt]:
+        if conn is not None:
             rows = conn.execute('''
+                SELECT permit, paper_no FROM printed_papers WHERE round_id = ? ORDER BY paper_no
+            ''', (round_id,))
+            return [self._decode(row) for row in rows]
+        with self._connection() as connection:
+            rows = connection.execute('''
                 SELECT permit, paper_no FROM printed_papers WHERE round_id = ? ORDER BY paper_no
             ''', (round_id,))
             return [self._decode(row) for row in rows]

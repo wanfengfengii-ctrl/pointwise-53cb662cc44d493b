@@ -4,10 +4,11 @@ import secrets
 from dataclasses import asdict, dataclass
 
 from issue.candidates import select_clue
-from issue.exposure import load_round_exposure
+from issue.exposure import load_issue_exposure
 from issue.requests import ClueRequest, RequestRepository, match_request
 from proof.repository import EditionRepository
 from rounds.roster import require_bound_desk
+from rounds.seat_moves import SeatMoveRepository
 from rounds.session import SessionRepository
 from rounds.store import BusinessError, ReviewStore, identifier, positive_integer
 
@@ -79,7 +80,12 @@ def issue_clue(store: ReviewStore, key: bytes, round_id, desk, request_id, alter
         clues = edition.by_clue()
         if any(name not in clues for name in ordered):
             raise BusinessError('unknown_clue')
-        exposure = load_round_exposure(repository, round_id)
+        departure_papers = None
+        if session.separated and desk == session.roster.second:
+            departed = SeatMoveRepository(conn).find_departed(round_id)
+            if departed is not None and departed.departure is not None:
+                departure_papers = departed.departure.get('papers')
+        exposure = load_issue_exposure(repository, session, desk, departure_papers)
         status, clue = select_clue(edition.catalog, clues, exposure, ordered)
         signed_permit = None
         if clue is not None:

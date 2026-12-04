@@ -40,10 +40,12 @@ class ReviewStore:
         from closeout.archive import CloseoutArchive
         from issue.requests import RequestRepository
         from proof.repository import EditionRepository
+        from rounds.seat_moves import SeatMoveRepository
         from rounds.session import SessionRepository
 
         with self.transaction(write=True) as conn:
             EditionRepository(conn).initialize()
             SessionRepository(conn).initialize()
             RequestRepository(conn).initialize()
+            SeatMoveRepository(conn).initialize()
             CloseoutArchive(conn).initialize()

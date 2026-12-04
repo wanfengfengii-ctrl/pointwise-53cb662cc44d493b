@@ -15,17 +15,21 @@ from urllib.parse import urlsplit
 from closeout.audit import order_papers, paper_candidates
 from closeout.lookup import read_report
 from closeout.report import close_round
+from issue.candidates import move_guaranteed_safe
 from issue.grants import issue_clue, read_issued_attempt
 from issue.reconcile import read_request_outcome, reconcile_attempt
 from issue.requests import RequestRepository
 from paper.desk import DeskLedger
 from paper.printing import print_paper
 from paper.receipts import list_round_receipts
+from paper.seat import admit_seat_departure, adjudicate_seat_move
 from paper.voiding import resolve_paper
 from proof.edition import publish_edition
 from proof.repository import EditionRepository
 from rounds.opening import open_round
 from rounds.reveal import reveal_round
+from rounds.seat_moves import SeatMoveRepository
+from rounds.seat_receipt import verify_departure
 from rounds.session import SessionRepository
 from rounds.store import BusinessError, ReviewStore, identifier
 
@@ -129,8 +133,8 @@ class ReviewAPI:
         with self.store.transaction(write=True) as conn:
             return publish_edition(EditionRepository(conn), candidates, correct_source, clues).published()
 
-    def round_open(self, round_id, edition_id, desks):
-        return open_round(self.store, round_id, edition_id, desks, self.desk_urls).as_json()
+    def round_open(self, round_id, edition_id, desks, separated=False):
+        return open_round(self.store, round_id, edition_id, desks, self.desk_urls, separated).as_json()
 
     def _read_round(self, round_id):
         round_id = identifier(round_id, 'invalid_round')
@@ -142,12 +146,12 @@ class ReviewAPI:
         session, edition = self._read_round(round_id)
         return {**session.as_json(), 'previews': [preview.as_json() for preview in edition.previews]}
 
-    def _desk_call(self, desk, route, body):
+    def _desk_call(self, desk, route, body, *, timeout=2.0):
         url = self.desk_urls.get(desk)
         if url is None:
             return None
         try:
-            status, result = post_json(url, route, body)
+            status, result = post_json(url, route, body, timeout=timeout)
         except (OSError, http.client.HTTPException, ValueError, RecursionError):
             return None
         if 400 <= status < 500:
@@ -226,6 +230,118 @@ class ReviewAPI:
     def report_read(self, close_id):
         return read_report(self.store, close_id)
 
+    def seat_move(self, round_id, move_id, visitor_id):
+        round_id = identifier(round_id, 'invalid_round')
+        move_id = identifier(move_id, 'invalid_move')
+        visitor_id = identifier(visitor_id, 'invalid_visitor')
+        with self.store.transaction(write=True) as conn:
+            session = SessionRepository(conn).require(round_id)
+            if not session.separated:
+                raise BusinessError('seat_move_not_separated', 409)
+            moves = SeatMoveRepository(conn)
+            stored = moves.find(round_id, move_id)
+            if stored is not None:
+                if stored.visitor_id != visitor_id:
+                    raise BusinessError('move_param_conflict', 409)
+                if stored.status == 'departed':
+                    return {'status': 'departed', 'departure': stored.departure}
+                if stored.status == 'rejected':
+                    return {'status': 'rejected'}
+            else:
+                if session.phase != 'blind':
+                    raise BusinessError('move_after_reveal', 409)
+                if moves.find_departed(round_id) is not None:
+                    raise BusinessError('move_already_departed', 409)
+                if moves.find_pending(round_id) is not None:
+                    return {'status': 'pending'}
+                moves.insert_pending(round_id, move_id, visitor_id)
+        return self._drive_seat_move(session, move_id, visitor_id)
+
+    def _west_commitment_basis(self, session):
+        """西台实纸（直读西台账）与西台仍可兑现许可（讲评台登记的 issued 请求）。"""
+        west_name = session.roster.second
+        west_papers = []
+        try:
+            result = self._desk_call(west_name, '/round_papers',
+                                     {'round_id': session.round_id}, timeout=5)
+        except BusinessError:
+            result = None
+        if (result is not None and result.get('desk') == west_name
+                and result.get('round_id') == session.round_id
+                and isinstance(result.get('papers'), list)):
+            west_papers = [paper for paper in result['papers']
+                           if _valid_paper_view(paper, west_name, session.round_id)]
+        with self.store.transaction() as conn:
+            requests = RequestRepository(conn).list_round_attempts(session.round_id)
+            catalog = EditionRepository(conn).read(session.edition_id).catalog
+        west_permits = [
+            {'clue_id': request.permit['clue_id'], 'supports': request.permit['supports']}
+            for request in requests
+            if request.desk == west_name and request.status == 'issued' and request.permit is not None
+        ]
+        return catalog, west_papers, west_permits
+
+    def _drive_seat_move(self, session, move_id, visitor_id):
+        round_id = session.round_id
+        self._sync(round_id)
+        catalog, west_papers, west_permits = self._west_commitment_basis(session)
+        handoff = {
+            'round_id': round_id,
+            'move_id': move_id,
+            'visitor_id': visitor_id,
+            'edition_id': session.edition_id,
+            'east': session.roster.first,
+            'west': session.roster.second,
+            'basis': {
+                'candidates': list(catalog.sources),
+                'west_papers': west_papers,
+                'west_permits': west_permits,
+            },
+        }
+        try:
+            result = self._desk_call(session.roster.first, '/seat_move', handoff, timeout=15)
+        except BusinessError:
+            LOG.warning('East seat_move refused handoff for %s/%s', round_id, move_id)
+            return {'status': 'pending'}
+        if not isinstance(result, dict) or result.get('status') not in ('rejected', 'departed', 'pending'):
+            return {'status': 'pending'}
+        if result['status'] == 'pending':
+            return {'status': 'pending'}
+        if result['status'] == 'rejected':
+            with self.store.transaction(write=True) as conn:
+                SeatMoveRepository(conn).mark_rejected(round_id, move_id, 'east_ruled_rejected')
+            return {'status': 'rejected'}
+
+        departure = result.get('departure')
+        try:
+            payload = verify_departure(self.key, departure)
+        except BusinessError:
+            LOG.exception('East returned unverifiable departure for %s/%s', round_id, move_id)
+            return {'status': 'pending'}
+        expected_binding = (round_id, move_id, visitor_id, session.edition_id,
+                             session.roster.first, session.roster.second)
+        if (payload['round_id'], payload['move_id'], payload['visitor_id'], payload['edition_id'],
+                payload['east'], payload['west']) != expected_binding:
+            LOG.warning('Departure binding mismatch for %s/%s', round_id, move_id)
+            return {'status': 'pending'}
+        if not all(_valid_paper_view(paper, session.roster.first, round_id)
+                   for paper in payload['papers']):
+            return {'status': 'pending'}
+
+        # 裁决窗口内西台可能新申请/新出纸：讲评台用最新实况按同一口径复核，
+        # 绝不放行合看不足两个版源的换席。
+        _, fresh_west_papers, fresh_west_permits = self._west_commitment_basis(session)
+        if not move_guaranteed_safe(
+                catalog, payload['papers'], fresh_west_papers,
+                [item['supports'] for item in fresh_west_permits]):
+            with self.store.transaction(write=True) as conn:
+                SeatMoveRepository(conn).mark_rejected(round_id, move_id, 'commitment_basis_changed')
+            return {'status': 'rejected'}
+
+        with self.store.transaction(write=True) as conn:
+            SeatMoveRepository(conn).mark_departed(round_id, move_id, departure)
+        return {'status': 'departed', 'departure': departure}
+
 
 def _valid_paper_view(paper, desk, round_id):
     if not isinstance(paper, dict) or paper.get('desk') != desk or paper.get('round_id') != round_id:
@@ -250,19 +366,27 @@ class DeskAPI:
     def round_papers(self, round_id):
         return {'round_id': round_id, 'desk': self.ledger.desk, 'papers': list_round_receipts(self.ledger, round_id)}
 
+    def seat_move(self, round_id=None, move_id=None, visitor_id=None, edition_id=None,
+                  east=None, west=None, basis=None, departure=None):
+        if departure is not None:
+            return admit_seat_departure(self.ledger, self.key, departure)
+        return adjudicate_seat_move(
+            self.ledger, self.key, round_id=round_id, move_id=move_id, visitor_id=visitor_id,
+            edition_id=edition_id, east=east, west=west, basis=basis)
+
 
 def make_review_server(store, key, desk_urls, port=0):
     store.initialize()
     api = ReviewAPI(store, key, desk_urls)
     routes = ('proof_publish', 'round_open', 'round_read', 'clue_issue', 'clue_lookup', 'paper_resolve',
-              'round_papers', 'round_reveal', 'round_close', 'report_read')
+              'round_papers', 'round_reveal', 'round_close', 'report_read', 'seat_move')
     return make_server({f'/{route}': getattr(api, route) for route in routes}, port)
 
 
 def make_desk_server(ledger, key, port=0):
     ledger.initialize()
     api = DeskAPI(ledger, key)
-    routes = ('paper_print', 'attempt_evidence', 'round_papers')
+    routes = ('paper_print', 'attempt_evidence', 'round_papers', 'seat_move')
     return make_server({f'/{route}': getattr(api, route) for route in routes}, port)
 
 
